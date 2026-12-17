@@ -1,6 +1,12 @@
 # oproxy-rs
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![1C:Enterprise](https://img.shields.io/badge/1C%3AEnterprise-8.3%20%7C%20crserver-ffcc00)](https://github.com/Ailirag/oproxy-rs)
+[![Rust](https://img.shields.io/badge/Rust-tokio%20async-orange)](https://github.com/Ailirag/oproxy-rs)
+
 Асинхронный TCP-прокси на Rust для сервера хранилища конфигураций **1С:Предприятие (`crserver`)** с диспетчером маршрутизации по версии Конфигуратора, нативным режимом службы Windows (SCM) и декларативными валидаторами коммитов.
+
+> *Async Rust TCP proxy for **1C:Enterprise (`crserver`)** configuration repository server: Configurator version dispatcher, declarative commit validators (`stop_file`, `comment_regex`), hot-reload rules, native Windows Service (SCM), and Prometheus `/metrics`.*
 
 Вдохновлён оригинальным проектом на OneScript [`infina15/oproxy`](https://github.com/infina15/oproxy) и переписан на `tokio` для стабильной работы под параллельной нагрузкой без блокировок, пауз GC и утечек буферов.
 
