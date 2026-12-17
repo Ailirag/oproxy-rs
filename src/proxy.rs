@@ -3,6 +3,7 @@ use crate::dispatcher::RouteDispatcher;
 use crate::observability::MetricsRegistry;
 use crate::protocol::{
     build_call_exception, AsyncPeekRead, BodyFraming, Frame, FrameReader, FramedBody,
+    ECHO_PROBE_EXACT,
 };
 use crate::types::{UpstreamTarget, ValidationOutcome};
 use crate::validators::RuleEngine;
@@ -880,6 +881,8 @@ pub async fn handle_session_with_metrics(
     let mut client_reader = FrameReader::new(client_read_half, srv.max_header_bytes).enable_peek();
     let mut selected_target: Option<UpstreamTarget> = None;
     let mut upstream: Option<UpstreamConn> = None;
+    let mut pending_control_frames: Vec<bytes::Bytes> = Vec::new();
+    let mut pending_control_bytes: usize = 0;
     let mut req_seq: u64 = 0;
 
     loop {
@@ -944,6 +947,25 @@ pub async fn handle_session_with_metrics(
                 }
             }
             Frame::EchoProbe(payload) => {
+                if payload != ECHO_PROBE_EXACT {
+                    tracing::debug!(
+                        conn_id,
+                        client_addr = %client_addr,
+                        method = "session_prefix",
+                        "forwarding one-way 224855B5 session prefix"
+                    );
+                    queue_or_forward_control(
+                        &mut upstream,
+                        &mut pending_control_frames,
+                        &mut pending_control_bytes,
+                        bytes::Bytes::copy_from_slice(&payload),
+                        storage_idle_timeout,
+                        write_timeout,
+                        &session_cancel,
+                    )
+                    .await;
+                    continue;
+                }
                 let req_start = Instant::now();
                 req_seq += 1;
                 let req_id = format!("req-{conn_id}-{req_seq}");
@@ -1021,6 +1043,32 @@ pub async fn handle_session_with_metrics(
                     }
                 }
                 let u = upstream.as_mut().expect("upstream connected");
+
+                let mut probe_flushed_bytes = 0u64;
+                if let Err(e) = flush_pending_control_frames(
+                    &mut u.writer,
+                    &mut pending_control_frames,
+                    &mut pending_control_bytes,
+                    write_timeout,
+                    &session_cancel,
+                    &mut probe_flushed_bytes,
+                )
+                .await
+                {
+                    record_req_metrics(metrics.as_ref(), "other", "error", &target.name, req_start);
+                    tracing::warn!(
+                        conn_id,
+                        req_id = %req_id,
+                        client_addr = %client_addr,
+                        upstream = %target.addr,
+                        method = "echo_probe",
+                        verdict = "error",
+                        duration_ms = req_start.elapsed().as_millis() as u64,
+                        error = %e,
+                        "upstream control frame flush failed for echo probe"
+                    );
+                    break;
+                }
 
                 if let Err(e) =
                     write_upstream_with_timeout(&mut u.writer, &payload, write_timeout, &session_cancel)
@@ -1110,22 +1158,16 @@ pub async fn handle_session_with_metrics(
                 );
             }
             Frame::Control(payload) => {
-                if let Some(ref mut u) = upstream {
-                    if u.last_used.elapsed() >= storage_idle_timeout
-                        || write_upstream_with_timeout(
-                            &mut u.writer,
-                            &payload,
-                            write_timeout,
-                            &session_cancel,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        upstream = None;
-                    } else {
-                        u.last_used = Instant::now();
-                    }
-                }
+                queue_or_forward_control(
+                    &mut upstream,
+                    &mut pending_control_frames,
+                    &mut pending_control_bytes,
+                    payload,
+                    storage_idle_timeout,
+                    write_timeout,
+                    &session_cancel,
+                )
+                .await;
             }
             Frame::MessageHeader {
                 raw_header,
@@ -1506,15 +1548,29 @@ pub async fn handle_session_with_metrics(
                         let u = upstream.as_mut().expect("upstream connected");
 
                         let mut upstream_bytes_written: u64 = 0;
-                        let send_res = send_framed_body_to_upstream(
+                        let send_res = match flush_pending_control_frames(
                             &mut u.writer,
-                            &raw_header,
-                            &body,
+                            &mut pending_control_frames,
+                            &mut pending_control_bytes,
                             write_timeout,
                             &session_cancel,
                             &mut upstream_bytes_written,
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(()) => {
+                                send_framed_body_to_upstream(
+                                    &mut u.writer,
+                                    &raw_header,
+                                    &body,
+                                    write_timeout,
+                                    &session_cancel,
+                                    &mut upstream_bytes_written,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        };
                         drop(body);
 
                         if let Err(err) = send_res {
@@ -1635,6 +1691,8 @@ pub async fn handle_session_with_metrics(
                         &candidate,
                         &mut selected_target,
                         &mut upstream,
+                        &mut pending_control_frames,
+                        &mut pending_control_bytes,
                         &mut client_reader,
                         &mut client_write,
                         &raw_header,
@@ -1690,6 +1748,8 @@ pub async fn handle_session_with_metrics(
                         &candidate,
                         &mut selected_target,
                         &mut upstream,
+                        &mut pending_control_frames,
+                        &mut pending_control_bytes,
                         &mut client_reader,
                         &mut client_write,
                         &raw_header,
@@ -1850,6 +1910,86 @@ async fn connect_upstream(
     })
 }
 
+const MAX_PENDING_CONTROL_FRAMES: usize = 16;
+const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
+
+async fn queue_or_forward_control(
+    upstream: &mut Option<UpstreamConn>,
+    pending: &mut Vec<bytes::Bytes>,
+    pending_bytes: &mut usize,
+    payload: bytes::Bytes,
+    storage_idle_timeout: Duration,
+    write_timeout: Duration,
+    session_cancel: &CancellationToken,
+) {
+    if let Some(ref mut u) = upstream {
+        if u.last_used.elapsed() < storage_idle_timeout
+            && flush_pending_control_frames(
+                &mut u.writer,
+                pending,
+                pending_bytes,
+                write_timeout,
+                session_cancel,
+                &mut 0u64,
+            )
+            .await
+            .is_ok()
+            && write_upstream_with_timeout(&mut u.writer, &payload, write_timeout, session_cancel)
+                .await
+                .is_ok()
+        {
+            u.last_used = Instant::now();
+            return;
+        }
+        *upstream = None;
+    }
+
+    if payload.len() > MAX_PENDING_CONTROL_BYTES {
+        tracing::debug!(
+            len = payload.len(),
+            "ignored oversized pending control frame"
+        );
+        return;
+    }
+
+    while pending.len() >= MAX_PENDING_CONTROL_FRAMES
+        || pending_bytes.saturating_add(payload.len()) > MAX_PENDING_CONTROL_BYTES
+    {
+        if pending.is_empty() {
+            break;
+        }
+        let dropped = pending.remove(0);
+        *pending_bytes = pending_bytes.saturating_sub(dropped.len());
+        tracing::debug!(
+            dropped_len = dropped.len(),
+            "dropped oldest pending control frame due to buffer limit"
+        );
+    }
+
+    *pending_bytes = pending_bytes.saturating_add(payload.len());
+    pending.push(payload);
+}
+
+async fn flush_pending_control_frames(
+    writer: &mut OwnedWriteHalf,
+    pending: &mut Vec<bytes::Bytes>,
+    pending_bytes: &mut usize,
+    write_timeout: Duration,
+    session_cancel: &CancellationToken,
+    upstream_bytes_written: &mut u64,
+) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for frame in pending.iter() {
+        write_upstream_with_timeout(writer, frame, write_timeout, session_cancel).await?;
+        *upstream_bytes_written = upstream_bytes_written.saturating_add(frame.len() as u64);
+    }
+    pending.clear();
+    *pending_bytes = 0;
+    Ok(())
+}
+
 async fn send_framed_body_to_upstream(
     writer: &mut OwnedWriteHalf,
     raw_header: &[u8],
@@ -1945,6 +2085,8 @@ async fn stream_request_and_relay(
     candidate: &UpstreamTarget,
     selected_target: &mut Option<UpstreamTarget>,
     upstream: &mut Option<UpstreamConn>,
+    pending_control_frames: &mut Vec<bytes::Bytes>,
+    pending_control_bytes: &mut usize,
     client_reader: &mut FrameReader<ClientReadHalf>,
     client_write: &mut ClientWriteHalf,
     raw_header: &[u8],
@@ -2010,6 +2152,43 @@ async fn stream_request_and_relay(
     let u = upstream.as_mut().expect("upstream connected");
 
     let mut upstream_bytes_written: u64 = 0;
+    if let Err(err) = flush_pending_control_frames(
+        &mut u.writer,
+        pending_control_frames,
+        pending_control_bytes,
+        write_timeout,
+        session_cancel,
+        &mut upstream_bytes_written,
+    )
+    .await
+    {
+        record_up_err(metrics, &up_s, "write");
+        record_req_metrics(metrics, method_label, "error", &up_s, req_start);
+        tracing::warn!(
+            conn_id,
+            req_id = %req_id,
+            client_addr = %client_addr,
+            platform_version = %platform_version,
+            upstream = %up_s,
+            alias = %alias,
+            method = method_label,
+            verdict = "error",
+            duration_ms = req_start.elapsed().as_millis() as u64,
+            error = %err,
+            "upstream control frame flush failed on streaming request"
+        );
+        let target_addr = u.target.addr;
+        *upstream = None;
+        let _ = send_call_exception(
+            client_write,
+            &upstream_comm_error_msg(target_addr, &err),
+            write_timeout,
+            session_cancel,
+        )
+        .await;
+        return false;
+    }
+
     if let Err(err) = write_tracked(
         &mut u.writer,
         raw_header,

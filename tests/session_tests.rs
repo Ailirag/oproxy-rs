@@ -1606,3 +1606,67 @@ async fn test_echo_probe_forwards_20_byte_echo_and_keeps_session_alive() {
     shutdown.session_cancel.cancel();
     let _ = upstream_task.await;
 }
+
+#[tokio::test]
+async fn test_non_echo_224855b5_prefix_forwards_one_way_before_post() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let session_prefix: [u8; 20] = [
+        0x22, 0x48, 0x55, 0xB5, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+        0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ];
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream_listener.accept().await.unwrap();
+        sock.write_all(&HELLO).await.unwrap();
+
+        let mut prefix_buf = [0u8; 20];
+        sock.read_exact(&mut prefix_buf).await.unwrap();
+        assert_eq!(prefix_buf, session_prefix);
+
+        let req = read_until_end_marker(&mut sock).await.unwrap();
+        assert!(String::from_utf8_lossy(&req).contains("DevDepot_depotInfo"));
+        sock.write_all(&build_http_response(b"<crs:ok/>"))
+            .await
+            .unwrap();
+    });
+
+    let routing = RoutingConfig {
+        unknown_version_policy: UnknownVersionPolicy::Fallback,
+        fallback_upstream: Some(upstream_addr),
+        routes: vec![RouteConfig {
+            name: "v27".into(),
+            match_type: MatchType::Prefix,
+            pattern: "8.3.27.*".into(),
+            upstream: upstream_addr,
+        }],
+    };
+    let (proxy_addr, shutdown, _server_task) =
+        start_test_proxy(routing, Arc::new(RuleEngine::empty()), |_| {}).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    read_exact_hello(&mut client).await;
+
+    let post = build_xml_post(
+        "DevDepot_depotInfo",
+        Some("8.3.27.2130"),
+        "repo",
+        "comment",
+        0,
+    );
+    let t0 = std::time::Instant::now();
+    client.write_all(&session_prefix).await.unwrap();
+    client.write_all(&post).await.unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(1), read_until_end_marker(&mut client))
+        .await
+        .expect("non-echo 224855B5 prefix must not stall for 30s echo timeout")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("<crs:ok/>"));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    shutdown.intake_cancel.cancel();
+    shutdown.session_cancel.cancel();
+    let _ = upstream_task.await;
+}
