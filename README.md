@@ -47,6 +47,11 @@ oproxy.exe service install -c C:\oproxy\config.toml --start-type auto
 oproxy.exe service start
 ```
 
+### Разрешение путей в `config.toml` и `rules.toml`
+
+- **Относительные пути** (`temp_dir`, `logging.file`, `validators.rules_file` в `config.toml`; `stop_dir`, `prefixes_file` в `rules.toml`) вычисляются относительно каталога, в котором лежит соответствующий файл конфигурации.
+- **Абсолютные пути** (например `D:\1C_Repo`, `D:\1C_Repo\список_префиксов`, `D:\Oproxy-rs\logs\oproxy.log`) используются **как есть**, без привязки к каталогу конфига — удобно, когда сам прокси и служба лежат в одном каталоге, а стоп-файлы и список префиксов — в корне каталога хранилищ 1С.
+
 ## Лицензия
 
 [MIT](LICENSE)
