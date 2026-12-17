@@ -1531,3 +1531,78 @@ async fn test_m18_xml_declaration_cases_zero_upstream() {
         shutdown.session_cancel.cancel();
     }
 }
+
+#[tokio::test]
+async fn test_echo_probe_forwards_20_byte_echo_and_keeps_session_alive() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream_listener.accept().await.unwrap();
+        sock.write_all(&HELLO).await.unwrap();
+        let mut probe_buf = [0u8; 20];
+        sock.read_exact(&mut probe_buf).await.unwrap();
+        assert_eq!(&probe_buf[..4], &[0x22, 0x48, 0x55, 0xB5]);
+        sock.write_all(&probe_buf).await.unwrap();
+
+        let mut ctrl_buf = [0u8; 32];
+        sock.read_exact(&mut ctrl_buf).await.unwrap();
+        assert_eq!(&ctrl_buf[..4], &[0x23, 0x49, 0x56, 0xB6]);
+
+        let req = read_until_end_marker(&mut sock).await.unwrap();
+        assert!(String::from_utf8_lossy(&req).contains("DevDepot_depotInfo"));
+        sock.write_all(&build_http_response(b"<crs:ok/>"))
+            .await
+            .unwrap();
+    });
+
+    let routing = RoutingConfig {
+        unknown_version_policy: UnknownVersionPolicy::Fallback,
+        fallback_upstream: Some(upstream_addr),
+        routes: vec![RouteConfig {
+            name: "v27".into(),
+            match_type: MatchType::Prefix,
+            pattern: "8.3.27.*".into(),
+            upstream: upstream_addr,
+        }],
+    };
+    let (proxy_addr, shutdown, _server_task) =
+        start_test_proxy(routing, Arc::new(RuleEngine::empty()), |_| {}).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    read_exact_hello(&mut client).await;
+
+    let probe: [u8; 20] = [
+        0x22, 0x48, 0x55, 0xB5, 0xD2, 0x72, 0x90, 0x63, 0x1E, 0x93, 0xE4, 0x47, 0x91, 0x7E, 0x20,
+        0x84, 0x20, 0x7E, 0x91, 0xFA,
+    ];
+    let t0 = std::time::Instant::now();
+    client.write_all(&probe).await.unwrap();
+    let mut echo = [0u8; 20];
+    tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut echo))
+        .await
+        .expect("echo probe should return promptly without waiting for END_MARKER")
+        .unwrap();
+    assert_eq!(echo, probe);
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    let post = build_xml_post(
+        "DevDepot_depotInfo",
+        Some("8.3.27.2130"),
+        "repo",
+        "comment",
+        0,
+    );
+    // Also send a 32-byte 23 49 56 B6 one-way control frame before POST
+    let mut ctrl = [0u8; 32];
+    ctrl[..4].copy_from_slice(&[0x23, 0x49, 0x56, 0xB6]);
+    ctrl[4..8].copy_from_slice(&32u32.to_be_bytes());
+    client.write_all(&ctrl).await.unwrap();
+    client.write_all(&post).await.unwrap();
+    let resp = read_until_end_marker(&mut client).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("<crs:ok/>"));
+
+    shutdown.intake_cancel.cancel();
+    shutdown.session_cancel.cancel();
+    let _ = upstream_task.await;
+}

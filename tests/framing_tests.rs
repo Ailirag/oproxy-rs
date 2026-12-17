@@ -1917,3 +1917,56 @@ async fn test_m07_buffer_body_allows_half_close_after_complete_frame_within_read
     .unwrap();
     assert_eq!(ctx.alias, "r");
 }
+
+#[tokio::test]
+async fn test_echo_probe_20_byte_frame_fragmented_and_pipelined() {
+    let probe: [u8; 20] = [
+        0x22, 0x48, 0x55, 0xB5, 0xD2, 0x72, 0x90, 0x63, 0x1E, 0x93, 0xE4, 0x47, 0x91, 0x7E, 0x20,
+        0x84, 0x20, 0x7E, 0x91, 0xFA,
+    ];
+
+    // 1. Fragmented 1-byte reads without END_MARKER
+    let chunks_1b: Vec<Vec<u8>> = probe.iter().map(|&b| vec![b]).collect();
+    let mut fr = FrameReader::new(ChunkedReader::new(chunks_1b), MAX_HEADER_BYTES);
+    assert_eq!(fr.next_frame().await.unwrap(), Some(Frame::EchoProbe(probe)));
+    assert_eq!(fr.next_frame().await.unwrap(), None);
+
+    // 2. Truncated <20 bytes at EOF -> UnexpectedEof
+    let mut fr_trunc = FrameReader::new(std::io::Cursor::new(&probe[..12]), MAX_HEADER_BYTES);
+    let err = fr_trunc.next_frame().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // 3. Pipelined UnlengthenedOpaque + END_MARKER + partial EchoProbe prefix
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"\x01\x02opaque");
+    wire.extend_from_slice(&END_MARKER);
+    wire.extend_from_slice(&probe);
+
+    let chunks_12b: Vec<Vec<u8>> = wire.chunks(12).map(|c| c.to_vec()).collect();
+    let mut fr_pipe = FrameReader::new(ChunkedReader::new(chunks_12b), MAX_HEADER_BYTES);
+    let framing = match fr_pipe.next_frame().await.unwrap().unwrap() {
+        Frame::MessageHeader { framing, .. } => framing,
+        other => panic!("expected MessageHeader, got {other:?}"),
+    };
+    let mut out = Vec::new();
+    fr_pipe
+        .stream_rest_to(&[], framing, MAX_BODY_BYTES, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(&out, b"\x01\x02opaque\x66\x53\xB2\xA6");
+    assert_eq!(
+        fr_pipe.next_frame().await.unwrap(),
+        Some(Frame::EchoProbe(probe))
+    );
+
+    // 4. Control frame (23 49 56 B6 + u32_be length = 32)
+    let mut ctrl = vec![0u8; 32];
+    ctrl[..4].copy_from_slice(&[0x23, 0x49, 0x56, 0xB6]);
+    ctrl[4..8].copy_from_slice(&32u32.to_be_bytes());
+    let mut fr_ctrl = FrameReader::new(std::io::Cursor::new(ctrl.clone()), MAX_HEADER_BYTES);
+    assert_eq!(
+        fr_ctrl.next_frame().await.unwrap(),
+        Some(Frame::Control(bytes::Bytes::from(ctrl)))
+    );
+    assert_eq!(fr_ctrl.next_frame().await.unwrap(), None);
+}

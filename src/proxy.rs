@@ -943,6 +943,190 @@ pub async fn handle_session_with_metrics(
                     }
                 }
             }
+            Frame::EchoProbe(payload) => {
+                let req_start = Instant::now();
+                req_seq += 1;
+                let req_id = format!("req-{conn_id}-{req_seq}");
+                let target = match dispatcher.resolve(None, selected_target.as_ref()) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        // Before any versioned request under `unknown_version_policy = "reject"`,
+                        // echo locally (analogous to pre-route PING) so keepalive probes succeed.
+                        if write_with_timeout(
+                            &mut client_write,
+                            &payload,
+                            write_timeout,
+                            &session_cancel,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        record_req_metrics(metrics.as_ref(), "other", "allow", "local", req_start);
+                        tracing::info!(
+                            conn_id,
+                            req_id = %req_id,
+                            client_addr = %client_addr,
+                            method = "echo_probe",
+                            verdict = "allow",
+                            duration_ms = req_start.elapsed().as_millis() as u64,
+                            "echo probe handled locally before route selection"
+                        );
+                        continue;
+                    }
+                };
+
+                let need_reconnect = match &upstream {
+                    Some(u) => {
+                        u.target.addr != target.addr || u.last_used.elapsed() >= storage_idle_timeout
+                    }
+                    None => true,
+                };
+                if need_reconnect {
+                    drop(upstream.take());
+                    match connect_upstream(
+                        &target,
+                        connect_timeout,
+                        read_timeout,
+                        srv.max_header_bytes,
+                        &session_cancel,
+                    )
+                    .await
+                    {
+                        Ok(u) => upstream = Some(u),
+                        Err(e) => {
+                            let up_s = target.addr.to_string();
+                            record_up_err(metrics.as_ref(), &up_s, "connect");
+                            record_req_metrics(
+                                metrics.as_ref(),
+                                "other",
+                                "error",
+                                &up_s,
+                                req_start,
+                            );
+                            tracing::warn!(
+                                conn_id,
+                                req_id = %req_id,
+                                client_addr = %client_addr,
+                                upstream = %up_s,
+                                method = "echo_probe",
+                                verdict = "error",
+                                duration_ms = req_start.elapsed().as_millis() as u64,
+                                error = %e,
+                                "upstream connect failed for echo probe"
+                            );
+                            break;
+                        }
+                    }
+                }
+                let u = upstream.as_mut().expect("upstream connected");
+
+                if let Err(e) =
+                    write_upstream_with_timeout(&mut u.writer, &payload, write_timeout, &session_cancel)
+                        .await
+                {
+                    record_req_metrics(metrics.as_ref(), "other", "error", &target.name, req_start);
+                    tracing::warn!(
+                        conn_id,
+                        req_id = %req_id,
+                        client_addr = %client_addr,
+                        upstream = %target.addr,
+                        method = "echo_probe",
+                        verdict = "error",
+                        duration_ms = req_start.elapsed().as_millis() as u64,
+                        error = %e,
+                        "upstream write failed for echo probe"
+                    );
+                    break;
+                }
+
+                let mut probe_ok = false;
+                loop {
+                    let resp = tokio::select! {
+                        biased;
+                        _ = session_cancel.cancelled() => break,
+                        res = u.reader.next_frame_with_timeout(read_timeout) => res,
+                    };
+                    match resp {
+                        Ok(Some(Frame::Ping)) => {
+                            if write_with_timeout(
+                                &mut client_write,
+                                &PING,
+                                write_timeout,
+                                &session_cancel,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Some(Frame::EchoProbe(echo))) => {
+                            if write_with_timeout(
+                                &mut client_write,
+                                &echo,
+                                write_timeout,
+                                &session_cancel,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            u.last_used = Instant::now();
+                            probe_ok = true;
+                            break;
+                        }
+                        Ok(_) | Err(_) => break,
+                    }
+                }
+
+                if !probe_ok {
+                    record_req_metrics(metrics.as_ref(), "other", "error", &target.name, req_start);
+                    tracing::warn!(
+                        conn_id,
+                        req_id = %req_id,
+                        client_addr = %client_addr,
+                        upstream = %target.addr,
+                        method = "echo_probe",
+                        verdict = "error",
+                        duration_ms = req_start.elapsed().as_millis() as u64,
+                        "echo probe response failed"
+                    );
+                    break;
+                }
+
+                record_req_metrics(metrics.as_ref(), "other", "allow", &target.name, req_start);
+                tracing::info!(
+                    conn_id,
+                    req_id = %req_id,
+                    client_addr = %client_addr,
+                    upstream = %target.addr,
+                    method = "echo_probe",
+                    verdict = "allow",
+                    duration_ms = req_start.elapsed().as_millis() as u64,
+                    "echo probe completed"
+                );
+            }
+            Frame::Control(payload) => {
+                if let Some(ref mut u) = upstream {
+                    if u.last_used.elapsed() >= storage_idle_timeout
+                        || write_upstream_with_timeout(
+                            &mut u.writer,
+                            &payload,
+                            write_timeout,
+                            &session_cancel,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        upstream = None;
+                    } else {
+                        u.last_used = Instant::now();
+                    }
+                }
+            }
             Frame::MessageHeader {
                 raw_header,
                 framing,
@@ -1265,7 +1449,7 @@ pub async fn handle_session_with_metrics(
                         // Route Commit Point: commit candidate & ensure upstream connection
                         let need_reconnect = match &upstream {
                             Some(u) => {
-                                u.target != candidate
+                                u.target.addr != candidate.addr
                                     || u.last_used.elapsed() >= storage_idle_timeout
                             }
                             None => true,
@@ -1784,7 +1968,7 @@ async fn stream_request_and_relay(
 ) -> bool {
     let up_s = candidate.addr.to_string();
     let need_reconnect = match upstream {
-        Some(u) => u.target != *candidate || u.last_used.elapsed() >= storage_idle_timeout,
+        Some(u) => u.target.addr != candidate.addr || u.last_used.elapsed() >= storage_idle_timeout,
         None => true,
     };
     if need_reconnect {
@@ -2122,6 +2306,16 @@ async fn relay_upstream_response(
                 }
                 client_response_bytes_sent = client_response_bytes_sent.saturating_add(4);
             }
+            Frame::EchoProbe(echo) => {
+                if write_with_timeout(client_write, &echo, write_timeout, session_cancel)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                client_response_bytes_sent = client_response_bytes_sent.saturating_add(20);
+            }
+            Frame::Control(_) => {}
             Frame::MessageHeader {
                 raw_header,
                 framing,

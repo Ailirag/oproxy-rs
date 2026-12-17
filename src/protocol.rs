@@ -156,6 +156,9 @@ type PeekEofFn<R> = fn(&mut R, &mut Context<'_>) -> Poll<io::Result<bool>>;
 pub const HELLO: [u8; 5] = [0x53, 0xF5, 0xC6, 0x1A, 0x7B];
 pub const END_MARKER: [u8; 4] = [0x66, 0x53, 0xB2, 0xA6];
 pub const PING: [u8; 4] = [0x21, 0x47, 0x54, 0xB3];
+pub const ECHO_PROBE_PREFIX: [u8; 4] = [0x22, 0x48, 0x55, 0xB5];
+pub const ECHO_PROBE_LEN: usize = 20;
+pub const CONTROL_FRAME_PREFIX: [u8; 4] = [0x23, 0x49, 0x56, 0xB6];
 pub const POST_PREFIX: [u8; 4] = *b"POST";
 pub const HTTP_PREFIX: [u8; 4] = *b"HTTP";
 
@@ -170,6 +173,8 @@ const MAX_QUOTA_WAIT_SLACK: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Ping,
+    EchoProbe([u8; ECHO_PROBE_LEN]),
+    Control(Bytes),
     MessageHeader {
         raw_header: Bytes,
         framing: BodyFraming,
@@ -325,7 +330,12 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         let prefix = &self.buf[..4];
         if self.pending_sig_prefix {
             self.pending_sig_prefix = false;
-            if prefix != PING && prefix != POST_PREFIX && prefix != HTTP_PREFIX && prefix != END_MARKER
+            if prefix != PING
+                && prefix != ECHO_PROBE_PREFIX
+                && prefix != CONTROL_FRAME_PREFIX
+                && prefix != POST_PREFIX
+                && prefix != HTTP_PREFIX
+                && prefix != END_MARKER
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -337,6 +347,48 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if prefix == PING {
             self.buf.advance(4);
             return Ok(Some(Frame::Ping));
+        }
+
+        if prefix == ECHO_PROBE_PREFIX {
+            if !self.ensure_bytes(ECHO_PROBE_LEN, read_timeout).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated echo probe frame at EOF",
+                ));
+            }
+            let mut payload = [0u8; ECHO_PROBE_LEN];
+            payload.copy_from_slice(&self.buf[..ECHO_PROBE_LEN]);
+            self.buf.advance(ECHO_PROBE_LEN);
+            return Ok(Some(Frame::EchoProbe(payload)));
+        }
+
+        if prefix == CONTROL_FRAME_PREFIX {
+            if !self.ensure_bytes(8, read_timeout).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated control frame header at EOF",
+                ));
+            }
+            let total_len = u32::from_be_bytes([
+                self.buf[4],
+                self.buf[5],
+                self.buf[6],
+                self.buf[7],
+            ]) as usize;
+            if total_len < 8 || total_len > self.max_header_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid control frame length",
+                ));
+            }
+            if !self.ensure_bytes(total_len, read_timeout).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated control frame body at EOF",
+                ));
+            }
+            let payload = self.buf.split_to(total_len).freeze();
+            return Ok(Some(Frame::Control(payload)));
         }
 
         let is_post = prefix == POST_PREFIX;
@@ -1461,10 +1513,17 @@ fn check_opaque_end_marker(buf: &[u8]) -> (bool, bool) {
     let after = &buf[4..];
     if remaining >= 4 {
         let next = &after[..4];
-        let matched = next == PING || next == POST_PREFIX || next == HTTP_PREFIX || next == END_MARKER;
+        let matched = next == PING
+            || next == ECHO_PROBE_PREFIX
+            || next == CONTROL_FRAME_PREFIX
+            || next == POST_PREFIX
+            || next == HTTP_PREFIX
+            || next == END_MARKER;
         return (matched, false);
     }
     let partial = PING.starts_with(after)
+        || ECHO_PROBE_PREFIX.starts_with(after)
+        || CONTROL_FRAME_PREFIX.starts_with(after)
         || POST_PREFIX.starts_with(after)
         || HTTP_PREFIX.starts_with(after)
         || END_MARKER.starts_with(after);
