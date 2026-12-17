@@ -1,0 +1,56 @@
+# Пример декларативных правил валидации oproxy-rs (rules.toml)
+# Относительные пути резолвятся от каталога, в котором лежит этот файл.
+
+[defaults]
+stop_dir = "stop-files"
+stop_file_encoding = "auto"      # auto (UTF-8 -> CP1251 fallback) | utf8 | cp1251
+default_stop_message = "Администратор запретил помещать объекты в хранилище"
+fail_mode = "fail_closed"        # fail_closed | fail_open
+
+# 1. Блокировка помещения в хранилище по наличию файла <alias>.стоп
+#    Например, для хранилища "Разработка/demo_repo"
+#    проверяется файл "stop-files/разработка^demo_repo.стоп".
+[[rules]]
+id = "stop-file-block"
+description = "Блокировка помещения объектов по стоп-файлу"
+enabled = true
+type = "stop_file"
+methods = ["DevDepot_commitObjects"]
+aliases = ["*"]
+
+# 2. Проверка комментария по списку префиксов из файла
+[[rules]]
+id = "commit-comment-prefix"
+description = "Обязательный префикс задачи в первой строке и описание со второй строки"
+enabled = true
+type = "comment_regex"
+methods = ["DevDepot_commitObjects", "DevDepot_changeVersion"]
+aliases = ["*"]
+prefixes_file = "список_префиксов"
+# В шаблоне {prefix} экранируется автоматически как regex-литерал
+pattern_template = "(?i)\\A{prefix}-[0-9]+\\r?\\n.{6,}"
+allow_empty_prefixes = true
+error_message = """
+Отказано в помещении в хранилище!
+Сообщение комментария не соответствует шаблону %Префикс%-%Номер задачи% %Краткое описание с новой строки (не менее 6 символов)%
+
+Пример:
+{example_prefix}-1234
+Что сделано
+
+Список разрешенных префиксов: {prefixes}."""
+
+# 3. Пример произвольного regex-правила только для конкретного хранилища (выключено по умолчанию)
+[[rules]]
+id = "erp-no-wip-commits"
+description = "Запрет временных коммитов WIP/FIXUP в основное хранилище ERP"
+enabled = false
+type = "comment_regex"
+methods = ["DevDepot_commitObjects"]
+aliases = ["erp/*", "разработка/erp*"]
+# Rust regex работает за линейное время (без lookahead); для инверсии используйте negate = true
+pattern = "(?i)\\b(WIP|FIXUP|TODO)\\b"
+negate = true
+error_message = """
+Отказано в помещении в хранилище!
+Комментарий не должен содержать временные пометки WIP, FIXUP или TODO."""

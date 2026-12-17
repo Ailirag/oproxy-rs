@@ -1,0 +1,74 @@
+# Пример конфигурации oproxy-rs (config.toml)
+# Относительные пути резолвятся от каталога, в котором лежит этот файл.
+
+[server]
+listen = "0.0.0.0:2555"
+max_connections = 256
+connect_timeout_ms = 5000
+read_timeout_ms = 30000
+write_timeout_ms = 30000
+idle_timeout_ms = 600000
+max_header_bytes = 65536
+max_memory_body_bytes = 67108864 # 64 MiB в памяти на запрос, далее временный файл
+max_total_body_memory_bytes = 536870912 # 512 MiB общий бюджет RAM под тела запросов
+max_request_body_bytes = 2147483648     # 2 GiB максимум одного запроса
+max_total_spool_bytes = 4294967296      # 4 GiB общий лимит временных spool-файлов
+quota_wait_timeout_ms = 1000            # таймаут ожидания квоты памяти/spool
+max_xml_field_bytes = 65536             # 64 KiB лимит извлекаемого XML-поля
+max_xml_preamble_bytes = 65536          # 64 KiB лимит преамбулы XML до <crs:call>
+max_xml_depth = 32                      # макс. глубина вложенности XML-тегов
+storage_idle_timeout_ms = 60000
+client_probe_interval_ms = 300000
+half_close_grace_ms = 30000
+temp_dir = "temp"
+shutdown_grace_ms = 10000
+
+[service]
+name = "OproxyService"
+display_name = "1C Storage Proxy (oproxy-rs)"
+description = "TCP-прокси, диспетчер версий и валидатор коммитов хранилища 1С"
+
+[logging]
+level = "info"                   # error | warn | info | debug | trace
+format = "pretty"                # pretty | json
+# file = "logs/oproxy.log"       # раскомментируйте для записи в файл при работе службой
+rotation = "daily"               # daily | never
+max_files = 14
+
+[telemetry]
+enabled = true
+listen = "127.0.0.1:9090"
+health_path = "/healthz"
+ready_path = "/readyz"
+metrics_path = "/metrics"
+
+[validators]
+rules_file = "rules.example.toml"
+hot_reload = true
+strict_reload = false
+reload_debounce_ms = 300
+on_error = "fail_closed"         # fail_closed | fail_open
+
+[routing]
+# "fallback" — использовать fallback_upstream, если версия не подошла ни под один маршрут
+# "reject"   — вернуть ошибку в Конфигуратор 1С
+unknown_version_policy = "fallback"
+fallback_upstream = "127.0.0.1:2542"
+
+[[routing.routes]]
+name = "Exact hotfix 8.3.22.2283"
+match_type = "exact"
+pattern = "8.3.22.2283"
+upstream = "192.0.2.12:2542"
+
+[[routing.routes]]
+name = "Platform 8.3.22 LTS"
+match_type = "prefix"
+pattern = "8.3.22.*"
+upstream = "192.0.2.10:2542"
+
+[[routing.routes]]
+name = "Platform 8.3.24 - 8.3.25"
+match_type = "range"
+pattern = ">=8.3.24, <8.3.26"
+upstream = "192.0.2.11:2542"

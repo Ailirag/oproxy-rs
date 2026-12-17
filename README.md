@@ -1,0 +1,52 @@
+# oproxy-rs
+
+Асинхронный TCP-прокси на Rust для сервера хранилища конфигураций **1С:Предприятие (`crserver`)** с диспетчером маршрутизации по версии Конфигуратора, нативным режимом службы Windows (SCM) и декларативными валидаторами коммитов.
+
+Вдохновлён оригинальным проектом на OneScript [`infina15/oproxy`](https://github.com/infina15/oproxy) и переписан на `tokio` для стабильной работы под параллельной нагрузкой без блокировок, пауз GC и утечек буферов.
+
+## Возможности
+
+- **Протокол 1C CRServer (`tokio` async):**
+  - Полный конечный автомат фрейминга (`HELLO`, `PING`, `END_MARKER`, `POST`/`HTTP`, `Content-Type`/`Content-Length`).
+  - Потоковый pass-through для невалидируемых операций и `O(1)`-RAM разбор XML (`<crs:call>`) с пропуском гигантских `<data>` без буферизации в памяти и с ограниченным spool на диск.
+- **Диспетчер версий Конфигуратора:**
+  - Маршрутизация к нужному `crserver` по атрибуту `version` (`8.3.x.y`) с правилами `exact`, segment-aware `prefix`, `range` (включая `~`), `fallback` / `reject`.
+- **Декларативные валидаторы (`rules.toml`):**
+  - `stop_file` — блокировка помещения (`DevDepot_commitObjects`) при наличии `.стоп`-файла (автоопределение UTF-8 / CP1251, защита от path traversal, ADS и симлинков).
+  - `comment_regex` — проверка комментария к коммиту/изменению версии по регулярному выражению и файлу префиксов с понятным сообщением об ошибке (`crs:call_exception`) в Конфигуратор.
+  - Hot-reload правил без перезапуска процесса (`ArcSwap`) и политики `fail_closed` / `fail_open`.
+- **Нативный режим службы Windows (SCM) и CLI:**
+  - `oproxy run` — консольный запуск (Windows / Linux).
+  - `oproxy service {install|uninstall|start|stop|status|run}` — управление службой Windows без внешних обёрток вроде `nssm`.
+  - `oproxy validate-config [--check-upstreams] [--strict]` — проверка конфигов и правил.
+  - `oproxy test-rules [--json]` — локальное тестирование правил без запуска прокси.
+- **Наблюдаемость:**
+  - HTTP-эндпоинты `/healthz`, `/readyz`, `/metrics` и структурированное логирование (`pretty` / `json`).
+
+## Сборка и тестирование
+
+```powershell
+cargo build --release
+cargo test -- --test-threads=4
+cargo clippy --all-targets -- -D warnings
+```
+
+## Быстрый старт
+
+См. готовые шаблоны конфигурации в [`examples/config.example.toml`](examples/config.example.toml) и [`examples/rules.example.toml`](examples/rules.example.toml):
+
+```powershell
+oproxy.exe validate-config -c examples\config.example.toml --strict
+oproxy.exe run -c examples\config.example.toml
+```
+
+Установка как службы Windows:
+
+```powershell
+oproxy.exe service install -c C:\oproxy\config.toml --start-type auto
+oproxy.exe service start
+```
+
+## Лицензия
+
+[MIT](LICENSE)
