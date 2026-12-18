@@ -883,6 +883,7 @@ async fn test_read_timeout_expiry_without_half_close_ignores_long_half_close_gra
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 120;
+        cfg.server.upstream_read_timeout_ms = 120;
         cfg.server.half_close_grace_ms = 3000;
     })
     .await;
@@ -925,6 +926,7 @@ async fn test_half_close_grace_expiry_on_stalled_upstream() {
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 100;
+        cfg.server.upstream_read_timeout_ms = 100;
         cfg.server.half_close_grace_ms = 150;
     })
     .await;
@@ -1167,6 +1169,7 @@ async fn test_independent_half_close_grace_shorter_than_read_timeout() {
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 800;
+        cfg.server.upstream_read_timeout_ms = 800;
         cfg.server.half_close_grace_ms = 120;
     })
     .await;
@@ -1210,6 +1213,7 @@ async fn test_pipelined_client_data_does_not_reset_upstream_read_timeout() {
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 250;
+        cfg.server.upstream_read_timeout_ms = 250;
         cfg.server.half_close_grace_ms = 250;
     })
     .await;
@@ -1404,6 +1408,7 @@ async fn test_half_close_grace_longer_than_read_timeout_succeeds() {
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 100;
+        cfg.server.upstream_read_timeout_ms = 100;
         cfg.server.half_close_grace_ms = 400;
     })
     .await;
@@ -1444,6 +1449,7 @@ async fn test_read_timeout_after_forwarded_ping_uses_read_timeout_not_half_close
     };
     let (proxy_addr, shutdown, _h) = start_test_proxy(routing, rules, |cfg| {
         cfg.server.read_timeout_ms = 100;
+        cfg.server.upstream_read_timeout_ms = 100;
         cfg.server.half_close_grace_ms = 1500;
     })
     .await;
@@ -1665,6 +1671,58 @@ async fn test_non_echo_224855b5_prefix_forwards_one_way_before_post() {
         .unwrap();
     assert!(String::from_utf8_lossy(&resp).contains("<crs:ok/>"));
     assert!(t0.elapsed() < Duration::from_secs(1));
+
+    shutdown.intake_cancel.cancel();
+    shutdown.session_cancel.cancel();
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn test_slow_upstream_response_uses_upstream_read_timeout_not_client_read_timeout() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream_listener.accept().await.unwrap();
+        sock.write_all(&HELLO).await.unwrap();
+        let req = read_until_end_marker(&mut sock).await.unwrap();
+        assert!(String::from_utf8_lossy(&req).contains("DevDepot_updateInfo"));
+        // Sleep longer than read_timeout_ms (80ms) but shorter than upstream_read_timeout_ms (1000ms)
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        sock.write_all(&build_http_response(b"<crs:ok/>"))
+            .await
+            .unwrap();
+    });
+
+    let routing = RoutingConfig {
+        unknown_version_policy: UnknownVersionPolicy::Fallback,
+        fallback_upstream: Some(upstream_addr),
+        routes: vec![],
+    };
+    let (proxy_addr, shutdown, _server_task) =
+        start_test_proxy(routing, Arc::new(RuleEngine::empty()), |cfg| {
+            cfg.server.read_timeout_ms = 80;
+            cfg.server.upstream_read_timeout_ms = 1000;
+        })
+        .await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    read_exact_hello(&mut client).await;
+
+    let post = build_xml_post(
+        "DevDepot_updateInfo",
+        Some("8.3.27.2130"),
+        "repo",
+        "",
+        0,
+    );
+    client.write_all(&post).await.unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), read_until_end_marker(&mut client))
+        .await
+        .expect("slow crserver response within upstream_read_timeout_ms must succeed")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("<crs:ok/>"));
 
     shutdown.intake_cancel.cancel();
     shutdown.session_cancel.cancel();

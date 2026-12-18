@@ -862,6 +862,7 @@ pub async fn handle_session_with_metrics(
     let srv = &config.server;
     let connect_timeout = Duration::from_millis(srv.connect_timeout_ms.max(1));
     let read_timeout = Duration::from_millis(srv.read_timeout_ms.max(1));
+    let upstream_read_timeout = Duration::from_millis(srv.upstream_read_timeout_ms.max(1));
     let write_timeout = Duration::from_millis(srv.write_timeout_ms.max(1));
     let idle_timeout = Duration::from_millis(srv.idle_timeout_ms.max(1));
     let storage_idle_timeout = Duration::from_millis(srv.storage_idle_timeout_ms.max(1));
@@ -1613,7 +1614,7 @@ pub async fn handle_session_with_metrics(
                             u,
                             &mut client_reader,
                             &mut client_write,
-                            read_timeout,
+                            upstream_read_timeout,
                             write_timeout,
                             half_close_grace,
                             &session_cancel,
@@ -2319,11 +2320,12 @@ async fn stream_request_and_relay(
     }
 
     u.last_used = Instant::now();
+    let upstream_read_timeout = Duration::from_millis(srv.upstream_read_timeout_ms.max(1));
     let ok = relay_upstream_response(
         u,
         client_reader,
         client_write,
-        read_timeout,
+        upstream_read_timeout,
         write_timeout,
         half_close_grace,
         session_cancel,
@@ -2367,7 +2369,7 @@ async fn relay_upstream_response(
     u: &mut UpstreamConn,
     client_reader: &mut FrameReader<ClientReadHalf>,
     client_write: &mut ClientWriteHalf,
-    read_timeout: Duration,
+    upstream_read_timeout: Duration,
     write_timeout: Duration,
     half_close_grace: Duration,
     session_cancel: &CancellationToken,
@@ -2382,7 +2384,7 @@ async fn relay_upstream_response(
         let up_last_read_ms = u.reader.reader_ref().last_read_ms.clone();
         let mut upstream_deadline = Instant::now()
             + if client_response_bytes_sent >= 1 || !client_half_closed {
-                read_timeout
+                upstream_read_timeout
             } else {
                 half_close_grace
             };
@@ -2413,7 +2415,7 @@ async fn relay_upstream_response(
                     _ = up_read_notify.notified() => {
                         let base = up_epoch + Duration::from_millis(up_last_read_ms.load(Ordering::Relaxed));
                         upstream_deadline = base + if client_response_bytes_sent >= 1 || !client_half_closed {
-                            read_timeout
+                            upstream_read_timeout
                         } else {
                             half_close_grace
                         };
@@ -2517,7 +2519,7 @@ async fn relay_upstream_response(
                         framing,
                         u64::MAX,
                         &mut tracked,
-                        read_timeout,
+                        upstream_read_timeout,
                         write_timeout,
                     ) => res,
                 };

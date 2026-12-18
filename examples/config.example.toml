@@ -7,6 +7,7 @@ listen = "0.0.0.0:2555"
 max_connections = 256
 connect_timeout_ms = 5000
 read_timeout_ms = 30000
+upstream_read_timeout_ms = 1800000 # 30 мин — ожидание ответа crserver на тяжёлых операциях (updateInfo, commit, bind)
 write_timeout_ms = 30000
 idle_timeout_ms = 600000
 max_header_bytes = 65536
